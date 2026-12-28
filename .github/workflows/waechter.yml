@@ -1,0 +1,34 @@
+name: Eil-Wächter
+on:
+  schedule:
+    - cron: "*/5 * * * *"   # GitHub startet oft 5–15 Min. später
+  workflow_dispatch:
+permissions:
+  contents: read
+  issues: write
+concurrency:
+  group: waechter
+  cancel-in-progress: false
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Gedächtnis laden
+        uses: actions/cache/restore@v4
+        with:
+          path: state.json
+          key: state-${{ github.run_id }}
+          restore-keys: state-
+      - name: Nachrichten und Kurse prüfen
+        env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 watch.py
+      - name: Gedächtnis speichern
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: state.json
+          key: state-${{ github.run_id }}

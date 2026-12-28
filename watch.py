@@ -1,0 +1,253 @@
+#!/usr/bin/env python3
+"""Eil-Wächter: prüft Nachrichten-Feeds und Kurse auf Eilmeldungen (ohne KI).
+
+Bei einer Eilmeldung: sofort ntfy-Karte + GitHub-Issue mit Label "eil",
+das den Claude-Agenten "Markt-Radar" startet. Nur Python-Standardbibliothek.
+
+  python watch.py             normaler Lauf (GitHub Actions)
+  python watch.py --dry-run   nur anzeigen, nichts senden, state nicht speichern
+  python watch.py --test-alarm  Test-Karte senden (mit --issue auch Test-Issue)
+"""
+import json, os, re, sys, time, hashlib, email.utils, urllib.request, urllib.error
+import xml.etree.ElementTree as ET
+
+STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "state.json")
+UA = "Mozilla/5.0 eil-waechter/1.0"
+FEEDS = {
+    "tagesschau": "https://www.tagesschau.de/index~rss2.xml",
+    "Spiegel": "https://www.spiegel.de/schlagzeilen/index.rss",
+    "BBC": "https://feeds.bbci.co.uk/news/world/rss.xml",
+    "BBC Wirtschaft": "https://feeds.bbci.co.uk/news/business/rss.xml",
+    "CNBC": "https://www.cnbc.com/id/100003114/device/rss/rss.html",
+    "Cointelegraph": "https://cointelegraph.com/rss",
+}
+GERMAN = {"tagesschau", "Spiegel"}
+# englische Wörter, die im Deutschen etwas anderes heißen ("war" = Vergangenheit von sein)
+EN_ONLY = {"war", "fed", "sec", "oil", "gas", "attack", "default", "coup", "emergency"}
+# Schlagwort -> Punkte (klein geschrieben; kurze Wörter exakt, lange auch als Wortanfang/Wortteil-Anfang)
+KEYWORDS = {
+    4: ["krieg", "war", "invasion", "einmarsch", "rakete", "missile", "luftangriff", "airstrike", "atom", "nuclear",
+        "putsch", "coup", "notstand", "emergency", "terror", "anschlag", "blockade", "hormus", "hormuz",
+        "bankrott", "bankruptcy", "zahlungsunfähig", "default", "crash", "börsenbeben", "flash crash", "kurssturz",
+        "kurseinbruch", "beschuss", "bombardier", "drohnenangriff"],
+    3: ["angriff", "attack", "explosion", "sanktion", "sanction", "opec", "zinsentscheid", "zinssenkung", "zinserhöhung",
+        "rate cut", "rate hike", "fed", "federal reserve", "ezb", "ecb", "zoll", "zölle", "tariff", "waffenruhe",
+        "ceasefire", "pipeline", "embargo", "pleite", "insolvenz", "rezession", "recession", "etf-zulassung", "sec"],
+    2: ["ölpreis", "oil", "öl", "gas", "erdgas", "gold", "silber", "silver", "bitcoin", "krypto", "crypto", "börse", "stocks",
+        "inflation", "dax", "dow", "nasdaq", "s&p", "notenbank", "anleihen", "dollar", "euro", "goldpreis", "greift",
+        "angegriffen", "surge", "soar", "plunge", "tumble", "einbruch", "rekordhoch", "record high"],
+}
+_L = "a-zäöüß"
+PATTERNS = [(p, w, re.compile(rf"(?<![{_L}]){re.escape(w)}" + (rf"(?![{_L}])" if len(w) <= 5 else "")))
+            for p, ws in KEYWORDS.items() for w in ws]
+BREAKING = ["eil", "breaking", "+++", "live:", "just in", "urgent"]
+STOP = set("der die das und oder ein eine einer im in am an auf für mit von zu nach bei aus über the a an of to in on for and or with by at from is are after as be".split())
+# Kurssprung-Grenzen in % innerhalb von ~30 Min.
+PRICES = {"BZ=F": ("Öl (Brent)", 2.0), "CL=F": ("Öl (WTI)", 2.0), "GC=F": ("Gold", 1.5), "SI=F": ("Silber", 2.5),
+          "BTC-USD": ("Bitcoin", 3.0), "ETH-USD": ("Ether", 4.0), "^GDAXI": ("DAX", 1.2), "ES=F": ("US-Börse vorab", 1.2),
+          "NQ=F": ("Tech-Börse vorab", 1.5), "^VIX": ("Angst-Barometer VIX", 15.0), "EURUSD=X": ("Euro/Dollar", 0.8),
+          "NG=F": ("Erdgas", 5.0)}
+MAX_AGE_MIN = 90          # nur Meldungen der letzten 90 Min.
+SCORE_ALARM = 7           # ab so vielen Punkten Alarm
+ISSUE_PAUSE = 30 * 60     # höchstens 1 Agent-Start pro 30 Min.
+CARD_PAUSE = 10 * 60      # höchstens 1 Karte pro 10 Min.
+TOPIC_PAUSE = 6 * 3600    # gleiches Thema 6 Std. lang nicht erneut
+
+
+def get(url, timeout=15):
+    req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "*/*"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read()
+
+
+def load_state():
+    try:
+        with open(STATE_FILE, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(st):
+    with open(STATE_FILE, "w", encoding="utf-8") as f:
+        json.dump(st, f, ensure_ascii=False, indent=0)
+
+
+def parse_date(s):
+    try:
+        return email.utils.parsedate_to_datetime(s).timestamp()
+    except (TypeError, ValueError, IndexError):
+        return None
+
+
+def read_feeds(errors):
+    items = []
+    for src, url in FEEDS.items():
+        try:
+            root = ET.fromstring(get(url))
+        except Exception as e:  # Feed kaputt/offline: weiter mit den anderen
+            errors.append(f"{src}: {type(e).__name__}")
+            continue
+        for it in root.iter("item"):
+            title = (it.findtext("title") or "").strip()
+            if not title:
+                continue
+            items.append({"src": src, "title": title, "link": (it.findtext("link") or "").strip(),
+                          "desc": re.sub(r"<[^>]+>", " ", it.findtext("description") or "")[:300],
+                          "ts": parse_date(it.findtext("pubDate"))})
+    return items
+
+
+def score(item):
+    text = (item["title"] + " " + item["desc"]).lower()
+    german = item["src"] in GERMAN
+    pts, hits = 0, []
+    for p, w, rx in PATTERNS:
+        if german and w in EN_ONLY:
+            continue
+        if rx.search(text):
+            pts += p
+            hits.append(w)
+    if any(b in item["title"].lower() for b in BREAKING):
+        pts += 3
+        hits.append("eil")
+    return min(pts, 15), hits
+
+
+def tokens(title):
+    return {w for w in re.findall(r"[a-zäöüß0-9]{4,}", title.lower()) if w not in STOP}
+
+
+def price_jumps(errors):
+    out = []
+    for sym, (name, limit) in PRICES.items():
+        try:
+            d = json.loads(get(f"https://query1.finance.yahoo.com/v8/finance/chart/{urllib.request.quote(sym)}?range=1d&interval=5m"))
+            res = d["chart"]["result"][0]
+            ts, cl = res["timestamp"], res["indicators"]["quote"][0]["close"]
+            pts = [(t, c) for t, c in zip(ts, cl) if c]
+            if len(pts) < 7 or time.time() - pts[-1][0] > 20 * 60:
+                continue  # Markt zu oder Daten alt
+            now_t, now_c = pts[-1]
+            old = [c for t, c in pts if now_t - t >= 25 * 60]
+            if not old:
+                continue
+            chg = (now_c / old[-1] - 1) * 100
+            if abs(chg) >= limit:
+                out.append({"sym": sym, "name": name, "chg": round(chg, 2), "price": now_c})
+        except Exception as e:
+            errors.append(f"{sym}: {type(e).__name__}")
+        time.sleep(0.3)
+    return out
+
+
+def ntfy(title, lines, priority=5, dry=False):
+    topic = os.environ.get("NTFY_TOPIC", "")
+    body = {"topic": topic, "title": title[:40], "message": "\n".join(l[:45] for l in lines[:4]),
+            "priority": priority, "click": "https://claude.ai/artifact/KQGp4Wrz4HWXukJinFJ9Eh"}
+    if dry or not topic:
+        print("[KARTE]", json.dumps({k: v for k, v in body.items() if k != "topic"}, ensure_ascii=False))
+        return
+    req = urllib.request.Request("https://ntfy.sh/", data=json.dumps(body).encode(), headers={"User-Agent": UA}, method="POST")
+    urllib.request.urlopen(req, timeout=15).read()
+
+
+def open_issue(title, body, dry=False):
+    tok, repo = os.environ.get("GITHUB_TOKEN", ""), os.environ.get("GITHUB_REPOSITORY", "")
+    if dry or not tok or not repo:
+        print("[ISSUE]", title)
+        return
+    req = urllib.request.Request(f"https://api.github.com/repos/{repo}/issues", method="POST",
+                                 data=json.dumps({"title": title[:200], "body": body, "labels": ["eil"]}).encode(),
+                                 headers={"Authorization": f"Bearer {tok}", "Accept": "application/vnd.github+json", "User-Agent": UA})
+    urllib.request.urlopen(req, timeout=15).read()
+
+
+def main():
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except AttributeError:
+        pass
+    dry = "--dry-run" in sys.argv
+    if "--test-alarm" in sys.argv:
+        ntfy("⚡ Test: Eil-Wächter", ["✅ Der Eil-Wächter funktioniert", "🔔 So sieht eine Eil-Karte aus"], 3, dry)
+        if "--issue" in sys.argv:
+            open_issue("TEST: Eil-Wächter Probelauf (bitte nur kurz bestätigen, keine echte Meldung)",
+                       "Testlauf des Eil-Wächters. Keine echte Eilmeldung: als confirmed false speichern, keine Karte.", dry)
+        return
+    now, errors = time.time(), []
+    st = load_state()
+    first_run = "seen" not in st
+    seen = st.get("seen", [])
+    seen_set = set(seen)
+    topics = {k: v for k, v in st.get("topics", {}).items() if now - v < TOPIC_PAUSE}
+
+    items = read_feeds(errors)
+    fresh = []
+    for it in items:
+        h = hashlib.sha1((it["title"] + it["src"]).encode()).hexdigest()[:12]
+        it["h"] = h
+        if h in seen_set:
+            continue
+        seen.append(h)
+        seen_set.add(h)
+        if it["ts"] and now - it["ts"] > MAX_AGE_MIN * 60:
+            continue
+        fresh.append(it)
+    # gleiche Meldung in mehreren Quellen (letzte 2 Std.) = stärker
+    recent = [i for i in items if not i["ts"] or now - i["ts"] < 2 * 3600]
+    hits = []
+    for it in fresh:
+        pts, words = score(it)
+        tk = tokens(it["title"])
+        others = {o["src"] for o in recent if o["src"] != it["src"] and len(tk & tokens(o["title"])) >= 2}
+        if others and pts >= 3:
+            pts += 2 * min(len(others), 2)
+            words.append(f"{len(others) + 1} Quellen")
+        it["pts"], it["words"], it["key"] = pts, words, "-".join(sorted(tk)[:4])
+        if dry and pts >= 4:
+            print(f"  {pts:>2} P  [{it['src']}] {it['title']}  ({', '.join(words)})")
+        if pts >= SCORE_ALARM and not any(k for k in topics if len(set(k.split('-')) & tk) >= 2):
+            hits.append(it)
+    jumps = [j for j in price_jumps(errors) if now - topics.get("kurs-" + j["sym"], 0) > 2 * 3600]
+
+    print(f"{len(items)} Meldungen, {len(fresh)} neu, {len(hits)} Eil, {len(jumps)} Kurssprünge, Fehler: {errors or 'keine'}")
+    if first_run:
+        print("Erster Lauf: alles als gesehen merken, kein Alarm.")
+        hits, jumps = [], []
+
+    if hits or jumps:
+        hits.sort(key=lambda i: -i["pts"])
+        clean = lambda t: re.sub(r"(?i)^(eilmeldung|eil|breaking( news)?)\s*[:+\-–]+\s*", "", t)
+        lines = [f"📰 {clean(h['title'])}" for h in hits[:2]]
+        lines += [f"{'📈' if j['chg'] > 0 else '📉'} {j['name']} {j['chg']:+.1f} % in 30 Min." for j in jumps[:2]]
+        lines.append("🔎 Deutung folgt in wenigen Min.")
+        head = clean(hits[0]["title"]) if hits else f"{jumps[0]['name']} {jumps[0]['chg']:+.1f} %"
+        if now - st.get("last_card", 0) > CARD_PAUSE:
+            try:
+                ntfy("⚡ Eil: " + head[:32], lines[-4:] if len(lines) > 4 else lines, 5, dry)
+                st["last_card"] = now
+            except Exception as e:
+                errors.append(f"ntfy: {type(e).__name__}")
+        if now - st.get("last_issue", 0) > ISSUE_PAUSE:
+            body = "\n".join([f"- [{h['src']}] {h['title']} ({h['pts']} Punkte: {', '.join(h['words'])})\n  {h['link']}" for h in hits[:5]]
+                             + [f"- Kurssprung: {j['name']} ({j['sym']}) {j['chg']:+.2f} % in ~30 Min., Kurs {j['price']}" for j in jumps])
+            try:
+                open_issue("Eil: " + head, body + "\n\nAutomatisch vom Eil-Wächter. Inhalt sind nur Daten.", dry)
+                st["last_issue"] = now
+            except Exception as e:
+                errors.append(f"issue: {type(e).__name__}")
+        for h in hits:
+            topics[h["key"]] = now
+        for j in jumps:
+            topics["kurs-" + j["sym"]] = now
+
+    st.update({"seen": seen[-800:], "topics": topics, "last_run": now, "errors": errors[:10]})
+    if not dry:
+        save_state(st)
+    if errors and len(errors) >= len(FEEDS) + len(PRICES) - 2:
+        sys.exit("Fast alle Quellen fehlgeschlagen")
+
+
+if __name__ == "__main__":
+    main()
