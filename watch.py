@@ -47,6 +47,10 @@ PRICES = {"BZ=F": ("Öl (Brent)", 2.0), "CL=F": ("Öl (WTI)", 2.0), "GC=F": ("Go
           "BTC-USD": ("Bitcoin", 3.0), "ETH-USD": ("Ether", 4.0), "^GDAXI": ("DAX", 1.2), "ES=F": ("US-Börse vorab", 1.2),
           "NQ=F": ("Tech-Börse vorab", 1.5), "^VIX": ("Angst-Barometer VIX", 15.0), "EURUSD=X": ("Euro/Dollar", 0.8),
           "NG=F": ("Erdgas", 5.0)}
+# Kurs-Alarm: Tagesbewegung gegenüber dem Vortag, höchstens 1× pro Wert und Tag, ohne Deutung
+DAILY = {"^GDAXI": "DAX", "^GSPC": "S&P 500 (USA)", "^IXIC": "Nasdaq (US-Technik)", "NVDA": "Nvidia", "AAPL": "Apple",
+         "EURUSD=X": "Euro/Dollar", "GC=F": "Gold", "BTC-USD": "Bitcoin", "ETH-USD": "Ether", "SOL-USD": "Solana", "XRP-USD": "XRP"}
+DAILY_LIMIT = 2.0
 MAX_AGE_MIN = 90          # nur Meldungen der letzten 90 Min.
 SCORE_ALARM = 7           # ab so vielen Punkten Alarm
 ALARM_PAUSE = 10 * 60     # höchstens 1 Alarm (Karte + Agent-Start für die Deutung) pro 10 Min.
@@ -117,27 +121,53 @@ def tokens(title):
     return {w for w in re.findall(r"[a-zäöüß0-9]{4,}", title.lower()) if w not in STOP}
 
 
-def price_jumps(errors):
-    out = []
-    for sym, (name, limit) in PRICES.items():
+def load_charts(errors):
+    """Kurse von heute je Symbol: (Punkte [(Zeit, Kurs)], Schlusskurs vom Vortag)."""
+    out = {}
+    for sym in dict.fromkeys([*PRICES, *DAILY]):
         try:
             d = json.loads(get(f"https://query1.finance.yahoo.com/v8/finance/chart/{urllib.request.quote(sym)}?range=1d&interval=5m"))
             res = d["chart"]["result"][0]
-            ts, cl = res["timestamp"], res["indicators"]["quote"][0]["close"]
-            pts = [(t, c) for t, c in zip(ts, cl) if c]
-            if len(pts) < 7 or time.time() - pts[-1][0] > 20 * 60:
-                continue  # Markt zu oder Daten alt
-            now_t, now_c = pts[-1]
-            old = [c for t, c in pts if now_t - t >= 25 * 60]
-            if not old:
-                continue
-            chg = (now_c / old[-1] - 1) * 100
-            if abs(chg) >= limit:
-                out.append({"sym": sym, "name": name, "chg": round(chg, 2), "price": now_c})
+            cl = res["indicators"]["quote"][0].get("close") or []
+            pts = [(t, c) for t, c in zip(res.get("timestamp") or [], cl) if c]
+            if pts and time.time() - pts[-1][0] <= 20 * 60:  # sonst Markt zu oder Daten alt
+                out[sym] = (pts, res["meta"].get("chartPreviousClose"))
         except Exception as e:
             errors.append(f"{sym}: {type(e).__name__}")
         time.sleep(0.3)
     return out
+
+
+def price_jumps(charts):
+    out = []
+    for sym, (name, limit) in PRICES.items():
+        pts = charts.get(sym, ([], None))[0]
+        if len(pts) < 7:
+            continue
+        now_t, now_c = pts[-1]
+        old = [c for t, c in pts if now_t - t >= 25 * 60]
+        if not old:
+            continue
+        chg = (now_c / old[-1] - 1) * 100
+        if abs(chg) >= limit:
+            out.append({"sym": sym, "name": name, "chg": round(chg, 2), "price": now_c})
+    return out
+
+
+def daily_moves(charts):
+    """Werte, die heute mindestens DAILY_LIMIT % gegenüber dem Vortag gestiegen oder gefallen sind."""
+    out = []
+    for sym, name in DAILY.items():
+        pts, prev = charts.get(sym, ([], None))
+        if pts and prev:
+            chg = (pts[-1][1] / prev - 1) * 100
+            if abs(chg) >= DAILY_LIMIT:
+                out.append({"sym": sym, "name": name, "chg": chg, "price": pts[-1][1]})
+    return sorted(out, key=lambda m: -abs(m["chg"]))
+
+
+def de(n, digits=2, sign=False):
+    return f"{n:{'+' if sign else ''},.{digits}f}".translate(str.maketrans(",.", ".,"))
 
 
 def ntfy(title, message, priority=5, dry=False, link=""):
@@ -210,12 +240,30 @@ def main():
             print(f"  {pts:>2} P  [{it['src']}] {it['title']}  ({', '.join(words)})")
         if pts >= SCORE_ALARM and not any(k for k in topics if len(set(k.split('-')) & tk) >= 2):
             hits.append(it)
-    jumps = [j for j in price_jumps(errors) if now - topics.get("kurs-" + j["sym"], 0) > 2 * 3600]
+    charts = load_charts(errors)
+    jumps = [j for j in price_jumps(charts) if now - topics.get("kurs-" + j["sym"], 0) > 2 * 3600]
 
-    print(f"{len(items)} Meldungen, {len(fresh)} neu, {len(hits)} Eil, {len(jumps)} Kurssprünge, Fehler: {errors or 'keine'}")
+    day = time.strftime("%Y-%m-%d", time.gmtime(now))
+    alerted = {k: v for k, v in st.get("moves", {}).items() if v == day}
+    moves = [m for m in daily_moves(charts) if m["sym"] not in alerted]
+
+    print(f"{len(items)} Meldungen, {len(fresh)} neu, {len(hits)} Eil, {len(jumps)} Kurssprünge, "
+          f"{len(moves)} Kurs-Alarme, {len(charts)} Märkte offen, Fehler: {errors or 'keine'}")
     if first_run:
         print("Erster Lauf: alles als gesehen merken, kein Alarm.")
-        hits, jumps = [], []
+        hits, jumps, moves = [], [], []
+
+    if moves:
+        text = "\n\n".join(f"{'📈' if m['chg'] > 0 else '📉'} {m['name']}: {de(m['chg'], 1, True)} % seit gestern\n"
+                           f"Kurs jetzt: {de(m['price'], 4 if m['price'] < 10 else 2)}" for m in moves)
+        top = moves[0]
+        more = f" und {len(moves) - 1} weitere" if len(moves) > 1 else ""
+        try:
+            ntfy(f"{'📈' if top['chg'] > 0 else '📉'} {top['name']} {de(top['chg'], 1, True)} %{more}", text,
+                 4 if abs(top["chg"]) >= 5 else 3, dry)
+            alerted.update({m["sym"]: day for m in moves})
+        except Exception as e:
+            errors.append(f"ntfy: {type(e).__name__}")
 
     if hits or jumps:
         hits.sort(key=lambda i: -i["pts"])
@@ -242,10 +290,10 @@ def main():
         for j in jumps:
             topics["kurs-" + j["sym"]] = now
 
-    st.update({"seen": seen[-800:], "topics": topics, "last_run": now, "errors": errors[:10]})
+    st.update({"seen": seen[-800:], "topics": topics, "moves": alerted, "last_run": now, "errors": errors[:10]})
     if not dry:
         save_state(st)
-    if errors and len(errors) >= len(FEEDS) + len(PRICES) - 2:
+    if errors and len(errors) >= len(FEEDS) + len({*PRICES, *DAILY}) - 2:
         sys.exit("Fast alle Quellen fehlgeschlagen")
 
 
