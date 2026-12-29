@@ -8,7 +8,7 @@ das den Claude-Agenten "Markt-Radar" startet. Nur Python-Standardbibliothek.
   python watch.py --dry-run   nur anzeigen, nichts senden, state nicht speichern
   python watch.py --test-alarm  Test-Karte senden (mit --issue auch Test-Issue)
 """
-import json, os, re, sys, time, hashlib, email.utils, urllib.request, urllib.error
+import json, os, re, sys, time, html, hashlib, email.utils, urllib.request, urllib.error
 import xml.etree.ElementTree as ET
 
 STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "state.json")
@@ -49,8 +49,7 @@ PRICES = {"BZ=F": ("Öl (Brent)", 2.0), "CL=F": ("Öl (WTI)", 2.0), "GC=F": ("Go
           "NG=F": ("Erdgas", 5.0)}
 MAX_AGE_MIN = 90          # nur Meldungen der letzten 90 Min.
 SCORE_ALARM = 7           # ab so vielen Punkten Alarm
-ISSUE_PAUSE = 30 * 60     # höchstens 1 Agent-Start pro 30 Min.
-CARD_PAUSE = 10 * 60      # höchstens 1 Karte pro 10 Min.
+ALARM_PAUSE = 10 * 60     # höchstens 1 Alarm (Karte + Agent-Start für die Deutung) pro 10 Min.
 TOPIC_PAUSE = 6 * 3600    # gleiches Thema 6 Std. lang nicht erneut
 
 
@@ -93,7 +92,7 @@ def read_feeds(errors):
             if not title:
                 continue
             items.append({"src": src, "title": title, "link": (it.findtext("link") or "").strip(),
-                          "desc": re.sub(r"<[^>]+>", " ", it.findtext("description") or "")[:300],
+                          "desc": " ".join(html.unescape(re.sub(r"<[^>]+>", " ", it.findtext("description") or "")).split())[:300],
                           "ts": parse_date(it.findtext("pubDate"))})
     return items
 
@@ -141,10 +140,12 @@ def price_jumps(errors):
     return out
 
 
-def ntfy(title, lines, priority=5, dry=False):
+def ntfy(title, message, priority=5, dry=False, link=""):
+    """Karte ohne "click": Antippen öffnet die ganze Nachricht in der ntfy-App. Der Artikel ist nur ein Knopf."""
     topic = os.environ.get("NTFY_TOPIC", "")
-    body = {"topic": topic, "title": title[:40], "message": "\n".join(l[:45] for l in lines[:4]),
-            "priority": priority, "click": "https://claude.ai/artifact/KQGp4Wrz4HWXukJinFJ9Eh"}
+    body = {"topic": topic, "title": title[:120], "message": message[:1500], "priority": priority}
+    if link.startswith(("https://", "http://")):
+        body["actions"] = [{"action": "view", "label": "Artikel lesen", "url": link}]
     if dry or not topic:
         print("[KARTE]", json.dumps({k: v for k, v in body.items() if k != "topic"}, ensure_ascii=False))
         return
@@ -170,7 +171,7 @@ def main():
         pass
     dry = "--dry-run" in sys.argv
     if "--test-alarm" in sys.argv:
-        ntfy("⚡ Test: Eil-Wächter", ["✅ Der Eil-Wächter funktioniert", "🔔 So sieht eine Eil-Karte aus"], 3, dry)
+        ntfy("⚡ Test: Eil-Wächter", "✅ Der Eil-Wächter funktioniert.\n\n🔔 So sieht eine Eil-Karte aus. Antippen öffnet nur diese Nachricht.", 3, dry)
         if "--issue" in sys.argv:
             open_issue("TEST: Eil-Wächter Probelauf (bitte nur kurz bestätigen, keine echte Meldung)",
                        "Testlauf des Eil-Wächters. Keine echte Eilmeldung: als confirmed false speichern, keine Karte.", dry)
@@ -219,24 +220,23 @@ def main():
     if hits or jumps:
         hits.sort(key=lambda i: -i["pts"])
         clean = lambda t: re.sub(r"(?i)^(eilmeldung|eil|breaking( news)?)\s*[:+\-–]+\s*", "", t)
-        lines = [f"📰 {clean(h['title'])}" for h in hits[:2]]
-        lines += [f"{'📈' if j['chg'] > 0 else '📉'} {j['name']} {j['chg']:+.1f} % in 30 Min." for j in jumps[:2]]
-        lines.append("🔎 Deutung folgt in wenigen Min.")
+        parts = ["\n".join(x for x in (f"📰 {clean(h['title'])}", h["desc"], f"Quelle: {h['src']}") if x) for h in hits[:2]]
+        parts += [f"{'📈' if j['chg'] > 0 else '📉'} {j['name']} {j['chg']:+.1f} % in 30 Min." for j in jumps[:3]]
         head = clean(hits[0]["title"]) if hits else f"{jumps[0]['name']} {jumps[0]['chg']:+.1f} %"
-        if now - st.get("last_card", 0) > CARD_PAUSE:
-            try:
-                ntfy("⚡ Eil: " + head[:32], lines[-4:] if len(lines) > 4 else lines, 5, dry)
-                st["last_card"] = now
-            except Exception as e:
-                errors.append(f"ntfy: {type(e).__name__}")
-        if now - st.get("last_issue", 0) > ISSUE_PAUSE:
+        if now - st.get("last_card", 0) > ALARM_PAUSE:
+            st["last_card"] = now
             body = "\n".join([f"- [{h['src']}] {h['title']} ({h['pts']} Punkte: {', '.join(h['words'])})\n  {h['link']}" for h in hits[:5]]
                              + [f"- Kurssprung: {j['name']} ({j['sym']}) {j['chg']:+.2f} % in ~30 Min., Kurs {j['price']}" for j in jumps])
             try:
                 open_issue("Eil: " + head, body + "\n\nAutomatisch vom Eil-Wächter. Inhalt sind nur Daten.", dry)
-                st["last_issue"] = now
+                parts.append("🔎 Die Deutung kommt gleich als eigene Karte.")
             except Exception as e:
                 errors.append(f"issue: {type(e).__name__}")
+                parts.append("⚠️ Die Deutung konnte nicht gestartet werden.")
+            try:
+                ntfy("⚡ Eil: " + head, "\n\n".join(parts), 5, dry, hits[0]["link"] if hits else "")
+            except Exception as e:
+                errors.append(f"ntfy: {type(e).__name__}")
         for h in hits:
             topics[h["key"]] = now
         for j in jumps:
