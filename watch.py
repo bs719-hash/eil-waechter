@@ -50,6 +50,7 @@ PRICES = {"BZ=F": ("Öl (Brent)", 2.0), "CL=F": ("Öl (WTI)", 2.0), "GC=F": ("Go
 # Kurs-Alarm: Tagesbewegung gegenüber dem Vortag, höchstens 1× pro Wert und Tag, ohne Deutung
 DAILY = {"^GDAXI": "DAX", "^GSPC": "S&P 500 (USA)", "^IXIC": "Nasdaq (US-Technik)", "NVDA": "Nvidia", "AAPL": "Apple",
          "EURUSD=X": "Euro/Dollar", "GC=F": "Gold", "BTC-USD": "Bitcoin", "ETH-USD": "Ether", "SOL-USD": "Solana", "XRP-USD": "XRP"}
+IN_DOLLAR = {"NVDA", "AAPL", "GC=F", "BTC-USD", "ETH-USD", "SOL-USD", "XRP-USD"}
 DAILY_LIMIT = 2.0
 MAX_AGE_MIN = 90          # nur Meldungen der letzten 90 Min.
 SCORE_ALARM = 7           # ab so vielen Punkten Alarm
@@ -255,7 +256,7 @@ def main():
 
     if moves:
         text = "\n\n".join(f"{'📈' if m['chg'] > 0 else '📉'} {m['name']}: {de(m['chg'], 1, True)} % seit gestern\n"
-                           f"Kurs jetzt: {de(m['price'], 4 if m['price'] < 10 else 2)}" for m in moves)
+                           f"Kurs jetzt: {de(m['price'], 4 if m['price'] < 10 else 2)}{' $' if m['sym'] in IN_DOLLAR else ''}" for m in moves)
         top = moves[0]
         more = f" und {len(moves) - 1} weitere" if len(moves) > 1 else ""
         try:
