@@ -1,7 +1,7 @@
 name: Eil-Wächter
+# Start alle 5 Min. durch cron-job.org (Auftrag "Eil-Wächter"). Kein GitHub-Zeitplan: der lief nur alle
+# paar Stunden, und GitHub schaltet Workflows mit Zeitplan nach 60 Tagen ohne Commit ab.
 on:
-  schedule:
-    - cron: "*/5 * * * *"   # GitHub startet oft 5–15 Min. später
   workflow_dispatch:
 permissions:
   contents: read
